@@ -7,6 +7,9 @@
 #include "gpu_device.h"
 #include "image.h"
 #include "imgui_animated.h"
+#ifdef __SWITCH__
+#include "platform_misc.h"
+#endif
 
 #include "common/assert.h"
 #include "common/easing.h"
@@ -2383,6 +2386,19 @@ void ImGuiFullscreen::DrawInputDialog()
 {
   if (!s_input_dialog_open)
     return;
+
+#ifdef __SWITCH__
+  // ImGui text fields receive no keyboard input on Switch, so use the system keyboard applet instead.
+  {
+    InputStringDialogCallback cb(std::move(s_input_dialog_callback));
+    const std::string guide(s_input_dialog_caption.empty() ? s_input_dialog_message : s_input_dialog_caption);
+    std::optional<std::string> text = PlatformMisc::ShowSoftwareKeyboard(guide.c_str(), nullptr, false);
+    CloseInputDialog();
+    if (text.has_value() && !text->empty() && cb)
+      cb(std::move(text.value()));
+    return;
+  }
+#endif
 
   ImGui::SetNextWindowSize(LayoutScale(700.0f, 0.0f));
   ImGui::SetNextWindowPos((ImGui::GetIO().DisplaySize - LayoutScale(0.0f, LAYOUT_FOOTER_HEIGHT)) * 0.5f,
