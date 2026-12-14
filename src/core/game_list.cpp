@@ -1202,9 +1202,15 @@ bool GameList::DownloadCovers(const std::vector<std::string>& url_templates, boo
 
     // we could actually do a few in parallel here...
     std::string filename = Path::URLDecode(url);
+#ifdef __SWITCH__
+    Log_InfoFmt("Requesting cover: {}", url);
+#endif
     downloader->CreateRequest(
       std::move(url), [use_serial, &save_callback, entry_path = std::move(entry_path), filename = std::move(filename)](
                         s32 status_code, const std::string& content_type, HTTPDownloader::Request::Data data) {
+#ifdef __SWITCH__
+        Log_InfoFmt("Cover response: HTTP {}, {} bytes, content type '{}'", status_code, data.size(), content_type);
+#endif
         if (status_code != HTTPDownloader::HTTP_STATUS_OK || data.empty())
           return;
 
@@ -1232,8 +1238,18 @@ bool GameList::DownloadCovers(const std::vector<std::string>& url_templates, boo
         if (write_path.empty())
           return;
 
+#ifdef __SWITCH__
+        if (!FileSystem::WriteBinaryFile(write_path.c_str(), data.data(), data.size()))
+        {
+          Log_ErrorFmt("Failed to write cover to '{}'", write_path);
+          return;
+        }
+        if (save_callback)
+          save_callback(entry, std::move(write_path));
+#else
         if (FileSystem::WriteBinaryFile(write_path.c_str(), data.data(), data.size()) && save_callback)
           save_callback(entry, std::move(write_path));
+#endif
       });
     downloader->WaitForAllRequests();
     progress->IncrementProgressValue();

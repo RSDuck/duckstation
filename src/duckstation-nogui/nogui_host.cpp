@@ -37,6 +37,8 @@
 #include "common/string_util.h"
 #include "common/threading.h"
 
+#include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cmath>
 #include <condition_variable>
@@ -126,6 +128,17 @@ static void CancelAsyncOp();
 static void StartAsyncOp(std::function<void(ProgressCallback*)> callback);
 static void AsyncOpThreadEntryPoint(std::function<void(ProgressCallback*)> callback);
 
+#ifdef __SWITCH__
+static void OpenDebugLog();
+static void CloseDebugLog();
+static void DebugLogCallback(void* pUserParam, const char* channelName, const char* functionName, LOGLEVEL level,
+                             std::string_view message);
+static void RunAchievementsLogin(Achievements::LoginRequestReason reason);
+static void RunCoverDownloader();
+static void StartCoverDownload(std::vector<std::string> url_templates, bool use_serial);
+static void CancelCoverDownload();
+#endif
+
 //////////////////////////////////////////////////////////////////////////
 // Local variable declarations
 //////////////////////////////////////////////////////////////////////////
@@ -146,6 +159,12 @@ static u32 s_blocking_cpu_events_pending = 0; // TODO: Token system would work b
 static std::mutex s_async_op_mutex;
 static std::thread s_async_op_thread;
 static AsyncOpProgressCallback* s_async_op_progress = nullptr;
+
+#ifdef __SWITCH__
+static std::mutex s_debug_log_mutex;
+static std::FILE* s_debug_log_file = nullptr;
+static std::atomic_bool s_cover_download_active{false};
+#endif
 } // namespace NoGUIHost
 
 #ifdef __SWITCH__
@@ -795,12 +814,25 @@ void Host::OnGameChanged(const std::string& disc_path, const std::string& game_s
 
 void Host::OnAchievementsLoginRequested(Achievements::LoginRequestReason reason)
 {
+#ifdef __SWITCH__
+  Log_InfoFmt("Achievements login requested (reason: {})",
+              (reason == Achievements::LoginRequestReason::TokenInvalid) ? "token invalid" : "user initiated");
+
+  // The software keyboard blocks, so show it from the event queue rather than in the middle of an ImGui frame.
+  Host::RunOnCPUThread([reason]() { NoGUIHost::RunAchievementsLogin(reason); });
+#else
   // noop
+#endif
 }
 
 void Host::OnAchievementsLoginSuccess(const char* username, u32 points, u32 sc_points, u32 unread_messages)
 {
+#ifdef __SWITCH__
+  Log_InfoFmt("Achievements logged in as '{}' ({} points, {} softcore, {} unread messages)", username, points,
+              sc_points, unread_messages);
+#else
   // noop
+#endif
 }
 
 void Host::OnAchievementsRefreshed()
@@ -815,7 +847,14 @@ void Host::OnAchievementsHardcoreModeChanged(bool enabled)
 
 void Host::OnCoverDownloaderOpenRequested()
 {
+#ifdef __SWITCH__
+  Log_InfoPrint("Cover downloader requested");
+
+  // The software keyboard blocks, so show it from the event queue rather than in the middle of an ImGui frame.
+  Host::RunOnCPUThread(&NoGUIHost::RunCoverDownloader);
+#else
   // noop
+#endif
 }
 
 void Host::SetMouseMode(bool relative, bool hide_cursor)
@@ -903,6 +942,239 @@ void Host::CancelGameListRefresh()
 {
   NoGUIHost::CancelAsyncOp();
 }
+
+#ifdef __SWITCH__
+
+void NoGUIHost::OpenDebugLog()
+{
+  // Keep the last few sessions only, and cap the size of each one, so the file can't grow forever on the SD card.
+  static constexpr u32 MAX_OLD_LOGS = 2;
+
+  const std::string path = Path::Combine(EmuFolders::DataRoot, "debug.log");
+  for (u32 i = MAX_OLD_LOGS; i > 0; i--)
+  {
+    const std::string older = Path::Combine(EmuFolders::DataRoot, fmt::format("debug.{}.log", i));
+    const std::string newer =
+      (i == 1) ? path : Path::Combine(EmuFolders::DataRoot, fmt::format("debug.{}.log", i - 1));
+    if (!FileSystem::FileExists(newer.c_str()))
+      continue;
+
+    if (FileSystem::FileExists(older.c_str()))
+      FileSystem::DeleteFile(older.c_str());
+    FileSystem::RenamePath(newer.c_str(), older.c_str());
+  }
+
+  {
+    std::unique_lock lock(s_debug_log_mutex);
+    s_debug_log_file = FileSystem::OpenCFile(path.c_str(), "wb");
+    if (!s_debug_log_file)
+      return;
+  }
+
+  Log::RegisterCallback(DebugLogCallback, nullptr);
+
+  const std::string username = Host::GetBaseStringSettingValue("Cheevos", "Username");
+  Log_InfoFmt("Debug log started. Cheevos enabled: {}, username: '{}', token stored: {}",
+              Host::GetBaseBoolSettingValue("Cheevos", "Enabled", false), username,
+              !Host::GetBaseStringSettingValue("Cheevos", "Token").empty());
+}
+
+void NoGUIHost::CloseDebugLog()
+{
+  Log::UnregisterCallback(DebugLogCallback, nullptr);
+
+  std::unique_lock lock(s_debug_log_mutex);
+  if (s_debug_log_file)
+  {
+    std::fclose(s_debug_log_file);
+    s_debug_log_file = nullptr;
+  }
+}
+
+void NoGUIHost::DebugLogCallback(void* pUserParam, const char* channelName, const char* functionName, LOGLEVEL level,
+                                 std::string_view message)
+{
+  static constexpr s64 MAX_LOG_SIZE = 1024 * 1024;
+  static constexpr const char* LEVEL_CHARS = "XEWPIVDRBT";
+
+  // Only the channels involved in the achievements login and the cover downloader, to keep SD writes down.
+  static constexpr std::array<std::string_view, 5> channels = {"Achievements", "NoGUIHost", "GameList",
+                                                               "HTTPDownloader", "PlatformMisc"};
+  if (level > LOGLEVEL_INFO || std::find(channels.begin(), channels.end(), channelName) == channels.end())
+    return;
+
+  std::unique_lock lock(s_debug_log_mutex);
+  if (!s_debug_log_file || FileSystem::FTell64(s_debug_log_file) >= MAX_LOG_SIZE)
+    return;
+
+  std::fprintf(s_debug_log_file, "[%10.4f] %c/%s: %.*s\n", Log::GetCurrentMessageTime(), LEVEL_CHARS[level],
+               channelName, static_cast<int>(message.size()), message.data());
+  std::fflush(s_debug_log_file);
+}
+
+void NoGUIHost::RunAchievementsLogin(Achievements::LoginRequestReason reason)
+{
+  const bool token_invalid = (reason == Achievements::LoginRequestReason::TokenInvalid);
+  const auto cancel_login = [token_invalid]() {
+    Log_InfoPrint("Achievements login cancelled by user");
+
+    // Disable hardcore mode if we cancelled reauthentication, same as the Qt login dialog.
+    if (token_invalid && System::IsValid())
+    {
+      auto lock = Achievements::GetLock();
+      if (!Achievements::HasActiveGame())
+        Achievements::DisableHardcoreMode();
+    }
+  };
+
+  const std::string last_username = Host::GetBaseStringSettingValue("Cheevos", "Username");
+  std::optional<std::string> username = PlatformMisc::ShowSoftwareKeyboard(
+    token_invalid ? "RetroAchievements token expired, enter your username" : "RetroAchievements username",
+    last_username.c_str(), false);
+  if (!username.has_value() || username->empty())
+  {
+    cancel_login();
+    return;
+  }
+
+  std::optional<std::string> password =
+    PlatformMisc::ShowSoftwareKeyboard("RetroAchievements password", nullptr, true);
+  if (!password.has_value() || password->empty())
+  {
+    cancel_login();
+    return;
+  }
+
+  Log_InfoFmt("Logging in to RetroAchievements as '{}' (password length {})...", username.value(),
+              password->size());
+
+  Error error;
+  const bool result = Achievements::Login(username->c_str(), password->c_str(), &error);
+  password->assign(password->size(), '\0');
+  if (!result)
+  {
+    Log_ErrorFmt("Achievements login failed: {}", error.GetDescription());
+    ImGuiFullscreen::OpenInfoMessageDialog(
+      "Login Error",
+      fmt::format("Login failed.\nError: {}\n\nPlease check your username and password, and try again.",
+                  error.GetDescription()));
+    return;
+  }
+
+  Log_InfoFmt("Achievements login succeeded, token stored: {}",
+              !Host::GetBaseStringSettingValue("Cheevos", "Token").empty());
+
+  if (!Host::GetBaseBoolSettingValue("Cheevos", "Enabled", false))
+  {
+    ImGuiFullscreen::OpenConfirmMessageDialog(
+      "Enable Achievements",
+      "Achievement tracking is not currently enabled. Your login will have no effect until after tracking is "
+      "enabled.\n\nDo you want to enable tracking now?",
+      [](bool result) {
+        if (!result)
+          return;
+
+        Log_InfoPrint("Enabling achievements after login");
+        Host::SetBaseBoolSettingValue("Cheevos", "Enabled", true);
+        Host::CommitBaseSettingChanges();
+        System::ApplySettings(false);
+      });
+  }
+}
+
+void NoGUIHost::RunCoverDownloader()
+{
+  if (s_cover_download_active.load(std::memory_order_acquire))
+  {
+    ImGuiFullscreen::OpenConfirmMessageDialog("Download Covers",
+                                              "A cover download is in progress.\n\nDo you want to cancel it?",
+                                              [](bool result) {
+                                                if (result)
+                                                  CancelCoverDownload();
+                                              });
+    return;
+  }
+
+  {
+    std::unique_lock lock(s_async_op_mutex);
+    if (s_async_op_progress)
+    {
+      lock.unlock();
+      Log_WarningPrint("Cover download requested while the game list is being scanned");
+      ImGuiFullscreen::OpenInfoMessageDialog(
+        "Download Covers", "The game list is still being scanned. Please try again once it has finished.");
+      return;
+    }
+  }
+
+  // Multiple templates can be given separated by spaces, like the lines in the Qt cover downloader.
+  const std::string last_templates = Host::GetBaseStringSettingValue("CoverDownloader", "URLTemplates");
+  std::optional<std::string> input = PlatformMisc::ShowSoftwareKeyboard(
+    "Cover URL template with ${serial}, ${title} or ${filetitle}", last_templates.c_str(), false);
+  if (!input.has_value())
+  {
+    Log_InfoPrint("Cover download cancelled at URL template input");
+    return;
+  }
+
+  std::vector<std::string> url_templates = StringUtil::SplitNewString(input.value(), ' ');
+  if (url_templates.empty())
+    return;
+
+  Host::SetBaseStringSettingValue("CoverDownloader", "URLTemplates", input->c_str());
+  Host::CommitBaseSettingChanges();
+
+  ImGuiFullscreen::OpenConfirmMessageDialog(
+    "Download Covers",
+    "Which file names should the covers be saved with?\n\nSerial file names are more reliable, title file names "
+    "are easier to read.",
+    [url_templates = std::move(url_templates)](bool use_serial) mutable {
+      StartCoverDownload(std::move(url_templates), use_serial);
+    },
+    "Serial File Names", "Title File Names");
+}
+
+void NoGUIHost::StartCoverDownload(std::vector<std::string> url_templates, bool use_serial)
+{
+  Log_InfoFmt("Starting cover download, use serial file names: {}", use_serial);
+  for (const std::string& url_template : url_templates)
+    Log_InfoFmt("URL template: {}", url_template);
+
+  s_cover_download_active.store(true, std::memory_order_release);
+  ImGuiFullscreen::ShowToast("Download Covers", "Downloading covers. Select Download Covers again to cancel.", 5.0f);
+
+  StartAsyncOp([url_templates = std::move(url_templates), use_serial](ProgressCallback* progress) {
+    u32 saved = 0;
+    GameList::DownloadCovers(url_templates, use_serial, progress,
+                             [&saved](const GameList::Entry* entry, std::string path) {
+                               saved++;
+                               Log_InfoFmt("Saved cover for '{}' to '{}'", entry->title, path);
+                             });
+
+    const bool cancelled = progress->IsCancelled();
+    Log_InfoFmt("Cover download {}, {} cover(s) saved", cancelled ? "cancelled" : "finished", saved);
+    s_cover_download_active.store(false, std::memory_order_release);
+
+    FullscreenUI::InvalidateCoverCache();
+    Host::RunOnCPUThread([saved, cancelled]() {
+      ImGuiFullscreen::ShowToast("Download Covers", fmt::format("{} {} cover(s) downloaded.",
+                                                                cancelled ? "Cancelled." : "Finished.", saved));
+    });
+  });
+}
+
+void NoGUIHost::CancelCoverDownload()
+{
+  std::unique_lock lock(s_async_op_mutex);
+  if (!s_cover_download_active.load(std::memory_order_acquire) || !s_async_op_progress)
+    return;
+
+  // Don't join the thread here, we're on the CPU thread and the current request may take a while to finish.
+  Log_InfoPrint("Cancelling cover download");
+  s_async_op_progress->SetCancelled();
+}
+
+#endif
 
 bool Host::IsFullscreen()
 {
@@ -1425,6 +1697,10 @@ int main(int argc, char* argv[])
   if (!NoGUIHost::ParseCommandLineParametersAndInitializeConfig(argc, argv, autoboot))
     return EXIT_FAILURE;
 
+#ifdef __SWITCH__
+  NoGUIHost::OpenDebugLog();
+#endif
+
   // the rest of initialization happens on the CPU thread.
   NoGUIHost::HookSignals();
   NoGUIHost::StartCPUThread();
@@ -1439,6 +1715,9 @@ int main(int argc, char* argv[])
 
   // Ensure log is flushed.
   Log::SetFileOutputParams(false, nullptr);
+#ifdef __SWITCH__
+  NoGUIHost::CloseDebugLog();
+#endif
 
   NoGUIHost::s_base_settings_interface.reset();
   g_nogui_window.reset();
